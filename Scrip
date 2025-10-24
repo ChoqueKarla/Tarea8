@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# setup_server.sh
+# Instala Apache, MariaDB, PHP, HAProxy, UFW y crea usuarios con contraseñas = nombre de usuario.
+# Compatible con Debian / Ubuntu.
+
+set -euo pipefail
+IFS=$'\n\t'
+
+USERS=(zurita choque medrano zambrana)
+PASS_FILE="/root/new_users.txt"
+LOG="/var/log/setup_server.log"
+
+echo "Inicio de instalación - $(date)" | tee -a "$LOG"
+
+# --- Actualización del sistema ---
+apt update -y
+apt upgrade -y
+
+# --- Paquetes básicos ---
+apt install -y software-properties-common apt-transport-https ca-certificates curl wget git zip htop nano vim unzip gnupg lsb-release
+
+# --- Servicios base ---
+apt install -y openssh-server apache2 mariadb-server haproxy ufw iptables-persistent build-essential
+
+# --- PHP 8.4 (si disponible) ---
+echo "Intentando instalar PHP 8.4 o la versión más reciente disponible..." | tee -a "$LOG"
+add-apt-repository -y ppa:ondrej/php || true
+apt update -y
+apt install -y php8.4 php8.4-fpm php8.4-mysql php8.4-cli php8.4-xml php8.4-mbstring || \
+apt install -y php php-fpm php-mysql php-cli php-xml php-mbstring
+
+# --- Habilitar servicios ---
+systemctl enable --now apache2
+systemctl enable --now mariadb
+systemctl enable --now ssh
+systemctl enable --now haproxy
+
+# --- Firewall básico ---
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow OpenSSH
+ufw allow 'Apache Full'
+ufw --force enable
+iptables-save > /etc/iptables/rules.v4 || true
+ip6tables-save > /etc/iptables/rules.v6 || true
+
+# --- Creación de usuarios ---
+echo "Creando usuarios..." | tee -a "$LOG"
+: > "$PASS_FILE"
+chmod 600 "$PASS_FILE"
+
+for u in "${USERS[@]}"; do
+  if id -u "$u" >/dev/null 2>&1; then
+    echo "El usuario $u ya existe, actualizando contraseña." | tee -a "$LOG"
+  else
+    useradd -m -s /bin/bash "$u"
+    echo "Usuario $u creado." | tee -a "$LOG"
+  fi
+
+  # Contraseña igual al nombre
+  echo "${u}:${u}" | chpasswd
+
+  # Forzar cambio al primer inicio de sesión
+  chage -d 0 "$u" || true
+
+  echo "$u:$u" >> "$PASS_FILE"
+done
+
+chmod 600 "$PASS_FILE"
+echo "Usuarios creados: ${USERS[*]}" | tee -a "$LOG"
+echo "Archivo con contraseñas: $PASS_FILE (permiso 600)" | tee -a "$LOG"
+
+# --- Configuración mínima de HAProxy ---
+HAPROXY_CFG="/etc/haproxy/haproxy.cfg"
+if ! grep -q "frontend http-in" "$HAPROXY_CFG" 2>/dev/null; then
+  cat > "$HAPROXY_CFG" <<'EOF'
+global
+    log /dev/log    local0
+    log /dev/log    local1 notice
+    daemon
+    maxconn 2000
+
+defaults
+    log     global
+    mode    http
+    option  httplog
+    option  dontlognull
+    timeout connect 5s
+    timeout client  50s
+    timeout server  50s
+
+frontend http-in
+    bind *:80
+    default_backend servers
+
+backend servers
+    server apache1 127.0.0.1:8080 check
+EOF
+
+  # Cambiar Apache a puerto 8080 para coexistir con HAProxy
+  if [ -f /etc/apache2/ports.conf ]; then
+    sed -i 's/Listen 80/Listen 8080/g' /etc/apache2/ports.conf || true
+    for f in /etc/apache2/sites-enabled/.conf /etc/apache2/sites-available/.conf; do
+      [ -f "$f" ] || continue
+      sed -i 's/:80>/:8080>/g' "$f" || true
+      sed -i 's/ 80/ 8080/g' "$f" || true
+    done
+    systemctl restart apache2
+  fi
+  systemctl restart haproxy
+fi
+
+# --- Limpieza ---
+apt autoremove -y
+apt autoclean -y
+
+echo "Instalación completada - $(date)" | tee -a "$LOG"
+echo "Resumen:"
+echo "- Servicios: Apache2, MariaDB, SSH, HAProxy"
+echo "- Firewall: UFW habilitado (SSH, HTTP, HTTPS)"
+echo "- Usuarios creados: ${USERS[*]}"
+echo "- Contraseñas (usuario = contraseña): ver $PASS_FILE"
+echo "- PHP instalado:"
+php -v | head -n1 || echo "PHP no detectado"
